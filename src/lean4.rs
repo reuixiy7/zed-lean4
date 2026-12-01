@@ -47,6 +47,10 @@ fn proxy_args(settings: Option<&Value>, goals_file: PathBuf) -> Vec<String> {
         (infoview, "enabled", "--no-infoview"),
         (infoview, "hover", "--no-hover"),
         (infoview, "auto_open", "--no-auto-open"),
+        (infoview, "show_instances", "--hide-instances"),
+        (infoview, "show_types", "--hide-types"),
+        (infoview, "show_inaccessible", "--hide-inaccessible"),
+        (infoview, "show_let_values", "--hide-let-values"),
         (settings, "abbreviations", "--no-abbreviations"),
         (settings, "declaration_status", "--no-status"),
     ] {
@@ -379,6 +383,27 @@ mod tests {
                 "--no-auto-open",
                 "--no-abbreviations",
                 "--no-status",
+            ]
+        );
+    }
+
+    #[test]
+    fn hypothesis_filters_are_passed_to_the_proxy() {
+        assert_eq!(
+            proxy_args(
+                Some(&json!({"infoview": {
+                    "show_instances": false, "show_types": false,
+                    "show_inaccessible": false, "show_let_values": false
+                }})),
+                PathBuf::from("InfoView.md")
+            ),
+            [
+                "--goals-file",
+                "InfoView.md",
+                "--hide-instances",
+                "--hide-types",
+                "--hide-inaccessible",
+                "--hide-let-values"
             ]
         );
     }

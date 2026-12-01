@@ -1,7 +1,7 @@
 use lean_proxy::lsp::OWN_ID_PREFIX;
-use lean_proxy::{framing, run, Config};
-use serde_json::{json, Value};
-use std::io::{pipe, BufReader, PipeWriter, Read};
+use lean_proxy::{Config, framing, run};
+use serde_json::{Value, json};
+use std::io::{BufReader, PipeReader, PipeWriter, Read, pipe};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -24,7 +24,7 @@ fn messages(input: impl Read + Send + 'static) -> Receiver<Value> {
 }
 
 /// A fake Lean server answering just enough requests.
-fn fake_server(input: impl Read + Send + 'static, mut output: PipeWriter) {
+fn fake_server(input: PipeReader, mut output: PipeWriter) {
     let requests = messages(input);
     thread::spawn(move || {
         for msg in requests {
@@ -39,6 +39,15 @@ fn fake_server(input: impl Read + Send + 'static, mut output: PipeWriter) {
             let Some(id) = msg.get("id").cloned() else {
                 continue;
             };
+            if msg["method"] == "$/lean/rpc/connect" {
+                framing::write_message(
+                    &mut output,
+                    &json!({"jsonrpc": "2.0", "id": id,
+                        "error": {"code": -32601, "message": "method not found"}}),
+                )
+                .unwrap();
+                continue;
+            }
             let result = match msg["method"].as_str() {
                 // Echoes the capability the proxy adds, so tests can see it arrived.
                 Some("initialize") => json!({"capabilities": {"hoverProvider": true,
@@ -79,11 +88,18 @@ struct Proxy {
 
 impl Proxy {
     fn start(config: Config) -> Self {
+        Self::start_with(config, fake_server)
+    }
+
+    fn start_with<F>(config: Config, server: F) -> Self
+    where
+        F: FnOnce(PipeReader, PipeWriter) + Send + 'static,
+    {
         let (client_in_r, client_in_w) = pipe().unwrap();
         let (client_out_r, client_out_w) = pipe().unwrap();
         let (server_in_r, server_in_w) = pipe().unwrap();
         let (server_out_r, server_out_w) = pipe().unwrap();
-        fake_server(server_in_r, server_out_w);
+        server(server_in_r, server_out_w);
         thread::spawn(move || run(config, client_in_r, client_out_w, server_in_w, server_out_r));
         Self {
             input: client_in_w,
@@ -128,6 +144,108 @@ fn wait_for_file(path: &PathBuf, done: impl Fn(&str) -> bool) -> String {
     }
 }
 
+/// A fake server implementing the structured Lean InfoView RPCs.
+fn structured_server(input: PipeReader, mut output: PipeWriter) {
+    let requests = messages(input);
+    thread::spawn(move || {
+        for msg in requests {
+            let method = msg["method"].as_str().unwrap_or_default();
+            if method == "textDocument/didOpen" {
+                continue;
+            }
+            if method == "$/lean/rpc/release" {
+                let refs = msg.pointer("/params/refs").cloned().unwrap_or_default();
+                framing::write_message(
+                    &mut output,
+                    &json!({"jsonrpc": "2.0", "method": "$/lean/test/release",
+                        "params": {"refs": refs}}),
+                )
+                .unwrap();
+                continue;
+            }
+            if method == "$/lean/plainGoal" {
+                framing::write_message(
+                    &mut output,
+                    &json!({"jsonrpc": "2.0", "method": "$/lean/test/unexpectedPlainGoal"}),
+                )
+                .unwrap();
+                continue;
+            }
+            if method == "$/lean/rpc/keepAlive" || method == "$/cancelRequest" {
+                continue;
+            }
+            let Some(id) = msg.get("id").cloned() else {
+                continue;
+            };
+            let response = match method {
+                "initialize" => {
+                    framing::write_message(
+                        &mut output,
+                        &json!({"jsonrpc": "2.0", "method": "$/lean/test/native",
+                            "params": {"message": "structured RPC active"}}),
+                    )
+                    .unwrap();
+                    json!({"jsonrpc": "2.0", "id": id,
+                        "result": {"capabilities": {"hoverProvider": true,
+                            "executeCommandProvider": {"commands": ["lean.original"]}}}})
+                }
+                "$/lean/rpc/connect" => json!({"jsonrpc": "2.0", "id": id,
+                    "result": {"sessionId": "session-with-a-large-string-id-18446744073709551615"}}),
+                "$/lean/rpc/call" => {
+                    assert_eq!(
+                        msg["params"]["sessionId"],
+                        "session-with-a-large-string-id-18446744073709551615"
+                    );
+                    assert_eq!(
+                        msg["params"]["position"],
+                        msg["params"]["params"]["position"]
+                    );
+                    let rpc_method = msg
+                        .pointer("/params/method")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let line = msg
+                        .pointer("/params/params/position/line")
+                        .and_then(Value::as_u64)
+                        .unwrap_or_default();
+                    if rpc_method == "Lean.Widget.getInteractiveTermGoal" && line == 0 {
+                        // Leave the term request pending while the primary goal is rendered.
+                        thread::sleep(Duration::from_millis(1000));
+                    }
+                    if rpc_method == "Lean.Widget.getInteractiveGoals" {
+                        let (name, ty, reference) = if line == 0 {
+                            ("x", "x = x", "primary-ref")
+                        } else {
+                            ("y", "y = y", "second-primary-ref")
+                        };
+                        let tagged = json!({"append": [
+                            {"tag": [{"info": {"__rpcref": reference}}, {"text": ty}]},
+                            {"tag": [{"info": {"__rpcref": reference}}, {"text": ""}]}
+                        ]});
+                        json!({"jsonrpc": "2.0", "id": id, "result": {"goals": [{
+                            "hyps": [{"names": [name], "type": {"text": "Nat"}}],
+                            "type": tagged, "goalPrefix": "⊢ ", "mvarId": format!("goal-{line}")
+                        }]}})
+                    } else {
+                        let reference = if line == 0 {
+                            "term-ref"
+                        } else {
+                            "second-term-ref"
+                        };
+                        json!({"jsonrpc": "2.0", "id": id, "result": {
+                            "hyps": [],
+                            "type": {"tag": [{"info": {"__rpcref": reference}}, {"text": "Nat"}]},
+                            "range": {}, "term": {}
+                        }})
+                    }
+                }
+                _ => json!({"jsonrpc": "2.0", "id": id, "result": null}),
+            };
+            framing::write_message(&mut output, &response).unwrap();
+        }
+    });
+}
+
 #[test]
 fn proxies_tracks_cursor_and_writes_goals() {
     let dir = temp_dir("goals");
@@ -153,10 +271,12 @@ fn proxies_tracks_cursor_and_writes_goals() {
         .iter()
         .find(|m| m["method"] == "window/showDocument")
         .expect("showDocument request");
-    assert!(show["params"]["uri"]
-        .as_str()
-        .unwrap()
-        .ends_with("/.lake/InfoView.md"));
+    assert!(
+        show["params"]["uri"]
+            .as_str()
+            .unwrap()
+            .ends_with("/.lake/InfoView.md")
+    );
     assert_eq!(show["params"]["takeFocus"], false);
 
     let by_id = |id: i64| {
@@ -182,8 +302,83 @@ fn proxies_tracks_cursor_and_writes_goals() {
     let text = wait_for_file(&goals_file, |t| t.contains("## Goal"));
     assert!(text.contains("A.lean:4:3"), "{text}");
     assert!(text.contains("x : Nat\n⊢ x = x"), "{text}");
-    // The expected type equals the goal target, so it is not repeated.
-    assert!(!text.contains("Expected type"), "{text}");
+    // The expected type keeps its full local context, so it remains useful
+    // even when its target text matches the tactic goal.
+    assert!(text.contains("Expected type"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn structured_rpc_renders_primary_goal_before_term_and_releases_references() {
+    let dir = temp_dir("structured-rpc");
+    let goals_file = dir.join(".lake/InfoView.md");
+    let mut config = Config::new(goals_file.clone());
+    config.auto_open = false;
+    let mut proxy = Proxy::start_with(config, structured_server);
+    let uri = "file:///tmp/Structured.lean";
+    proxy.send([
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "capabilities": {"window": {"showDocument": {"support": false}}}
+        }}),
+        json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+            "textDocument": {"uri": uri, "languageId": "lean4", "version": 1,
+                "text": "example : True := by\n  trivial"}
+        }}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "textDocument/documentHighlight",
+            "params": {"textDocument": {"uri": uri}, "position": {"line": 0, "character": 2}}}),
+    ]);
+    let initial = proxy.receive_until(|messages| messages.iter().any(|message| message["id"] == 1));
+    assert!(
+        initial
+            .iter()
+            .any(|message| message["method"] == "$/lean/test/native")
+    );
+
+    // The expected-type request is deliberately delayed by the fake server. The
+    // primary structured goal should still be visible while it is outstanding.
+    let first = wait_for_file(&goals_file, |text| text.contains("x : Nat"));
+    assert!(first.contains("⊢ x = x"), "{first}");
+    assert!(!first.contains("Expected type"), "{first}");
+
+    proxy.send([
+        json!({"jsonrpc": "2.0", "id": 3, "method": "textDocument/documentHighlight",
+        "params": {"textDocument": {"uri": uri}, "position": {"line": 1, "character": 2}}}),
+    ]);
+    let later = proxy.receive_until(|messages| {
+        ["primary-ref", "term-ref"].iter().all(|reference| {
+            messages.iter().any(|message| {
+                message["method"] == "$/lean/test/release"
+                    && message.pointer("/params/refs/0/__rpcref") == Some(&json!(reference))
+            })
+        })
+    });
+    let second = wait_for_file(&goals_file, |text| {
+        text.contains("y : Nat") && text.contains("Expected type")
+    });
+    assert!(second.contains("⊢ y = y"), "{second}");
+    assert!(second.contains("Expected type"), "{second}");
+    let release = later
+        .iter()
+        .find(|message| {
+            message["method"] == "$/lean/test/release"
+                && message.pointer("/params/refs/0/__rpcref") == Some(&json!("primary-ref"))
+        })
+        .expect("release of the first structured goal references");
+    assert_eq!(release["params"]["refs"].as_array().unwrap().len(), 2);
+    assert!(
+        later
+            .iter()
+            .any(|message| message["method"] == "$/lean/test/release"
+                && message.pointer("/params/refs/0/__rpcref") == Some(&json!("term-ref"))),
+        "the cancelled request's late result must also release its references: {later:?}"
+    );
+
+    let mut all = initial;
+    all.extend(later);
+    assert!(
+        !all.iter()
+            .any(|message| message["method"] == "$/lean/test/unexpectedPlainGoal")
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -285,10 +480,12 @@ fn disabling_infoview_keeps_unicode_input_hovers_status_and_reference_available(
     );
     assert!(!hover.contains('⊢'));
     assert_eq!(by_id(4)["result"]["items"][0]["textEdit"]["newText"], "α");
-    assert!(by_id(5)["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("infoview.enabled"));
+    assert!(
+        by_id(5)["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("infoview.enabled")
+    );
     let diagnostic = received
         .iter()
         .find(|msg| msg["method"] == "textDocument/publishDiagnostics")
@@ -297,9 +494,11 @@ fn disabling_infoview_keeps_unicode_input_hovers_status_and_reference_available(
         diagnostic["params"]["diagnostics"][0]["message"],
         "✅ Goals accomplished"
     );
-    assert!(!received
-        .iter()
-        .any(|msg| msg["method"] == "window/showDocument"));
+    assert!(
+        !received
+            .iter()
+            .any(|msg| msg["method"] == "window/showDocument")
+    );
     assert!(!goals_file.exists());
 
     proxy.send([
@@ -335,18 +534,22 @@ fn disabling_infoview_keeps_unicode_input_hovers_status_and_reference_available(
         .iter()
         .find(|msg| msg["method"] == "window/showDocument")
         .unwrap();
-    assert!(open["params"]["uri"]
-        .as_str()
-        .unwrap()
-        .ends_with("/AbbreviationView.md"));
+    assert!(
+        open["params"]["uri"]
+            .as_str()
+            .unwrap()
+            .ends_with("/AbbreviationView.md")
+    );
     proxy.send([
         json!({"jsonrpc": "2.0", "id": open["id"], "result": {"success": true}}),
         execute_command(json!(7), "lean.original"),
     ]);
-    assert!(proxy
-        .receive_until(|messages| messages.iter().any(|msg| msg["id"] == 6))
-        .iter()
-        .any(|msg| msg["id"] == 6 && msg.get("result").is_some()));
+    assert!(
+        proxy
+            .receive_until(|messages| messages.iter().any(|msg| msg["id"] == 6))
+            .iter()
+            .any(|msg| msg["id"] == 6 && msg.get("result").is_some())
+    );
     loop {
         let request = requests.recv_timeout(TIMEOUT).unwrap();
         let method = request["method"].as_str().unwrap();
@@ -462,9 +665,11 @@ fn opens_infoview_on_command_without_auto_open_and_preserves_existing_goals() {
             capabilities["executeCommandProvider"]["commands"],
             json!(["lean.original", SHOW_ABBREVIATIONS, OPEN_INFOVIEW])
         );
-        assert!(!initialized
-            .iter()
-            .any(|m| m["method"] == "window/showDocument"));
+        assert!(
+            !initialized
+                .iter()
+                .any(|m| m["method"] == "window/showDocument")
+        );
         let goals = "## Goal\n\n```lean\nx : Nat\n⊢ x = x\n```\n";
         std::fs::write(&goals_file, goals).unwrap();
 
@@ -506,10 +711,12 @@ fn infoview_command_recreates_missing_files_and_reports_write_failures() {
             "capabilities": {"window": {"showDocument": {"support": true}}}
         }}),
     ]);
-    assert!(proxy
-        .receive_until(|r| r.iter().any(|m| m["id"] == 1))
-        .iter()
-        .any(|m| m["id"] == 1));
+    assert!(
+        proxy
+            .receive_until(|r| r.iter().any(|m| m["id"] == 1))
+            .iter()
+            .any(|m| m["id"] == 1)
+    );
     std::fs::remove_file(&goals_file).unwrap();
     proxy.send([execute_command(json!(2), OPEN_INFOVIEW)]);
     let requested = proxy.receive_until(|r| r.iter().any(|m| m["method"] == "window/showDocument"));
@@ -517,14 +724,18 @@ fn infoview_command_recreates_missing_files_and_reports_write_failures() {
         .iter()
         .find(|m| m["method"] == "window/showDocument")
         .unwrap();
-    assert!(std::fs::read_to_string(&goals_file)
-        .unwrap()
-        .contains("Move the cursor inside a Lean file"));
+    assert!(
+        std::fs::read_to_string(&goals_file)
+            .unwrap()
+            .contains("Move the cursor inside a Lean file")
+    );
     proxy.send([json!({"jsonrpc": "2.0", "id": open["id"], "result": {"success": true}})]);
-    assert!(proxy
-        .receive_until(|r| r.iter().any(|m| m["id"] == 2))
-        .iter()
-        .any(|m| m["id"] == 2));
+    assert!(
+        proxy
+            .receive_until(|r| r.iter().any(|m| m["id"] == 2))
+            .iter()
+            .any(|m| m["id"] == 2)
+    );
 
     std::fs::remove_file(&goals_file).unwrap();
     std::fs::create_dir(&goals_file).unwrap();
@@ -532,13 +743,17 @@ fn infoview_command_recreates_missing_files_and_reports_write_failures() {
     let received = proxy.receive_until(|r| r.iter().any(|m| m["id"] == 3));
     let response = received.iter().find(|m| m["id"] == 3).unwrap();
     assert_eq!(response["error"]["code"], -32803);
-    assert!(response["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("Cannot write"));
-    assert!(!received
-        .iter()
-        .any(|m| m["method"] == "window/showDocument"));
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Cannot write")
+    );
+    assert!(
+        !received
+            .iter()
+            .any(|m| m["method"] == "window/showDocument")
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -585,10 +800,12 @@ fn opens_the_complete_reference_on_demand_and_preserves_lean_commands() {
             .unwrap();
         assert_eq!(open["params"]["takeFocus"], true);
         assert_eq!(open["params"]["external"], false);
-        assert!(open["params"]["uri"]
-            .as_str()
-            .unwrap()
-            .ends_with("/.lake/AbbreviationView.md"));
+        assert!(
+            open["params"]["uri"]
+                .as_str()
+                .unwrap()
+                .ends_with("/.lake/AbbreviationView.md")
+        );
         assert!(
             !requested.iter().any(|m| m["id"] == command_id),
             "wait for the open result"
@@ -634,10 +851,12 @@ fn opens_the_complete_reference_on_demand_and_preserves_lean_commands() {
             old_time
         );
         proxy.send([json!({"jsonrpc": "2.0", "id": open["id"], "result": {"success": true}})]);
-        assert!(proxy
-            .receive_until(|r| r.iter().any(|m| m["id"] == 3))
-            .iter()
-            .any(|m| m["id"] == 3));
+        assert!(
+            proxy
+                .receive_until(|r| r.iter().any(|m| m["id"] == 3))
+                .iter()
+                .any(|m| m["id"] == 3)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -657,8 +876,7 @@ fn view_commands_are_not_advertised_without_show_document_support() {
     ]);
     let received = proxy.receive_until(|r| (1..=3).all(|id| r.iter().any(|m| m["id"] == id)));
     assert_eq!(
-        received.iter().find(|m| m["id"] == 1).unwrap()["result"]["capabilities"]
-            ["executeCommandProvider"],
+        received.iter().find(|m| m["id"] == 1).unwrap()["result"]["capabilities"]["executeCommandProvider"],
         json!({"commands": ["lean.original"], "workDoneProgress": true})
     );
     for id in [2, 3] {
@@ -669,9 +887,11 @@ fn view_commands_are_not_advertised_without_show_document_support() {
                 .contains("window/showDocument")
         );
     }
-    assert!(!received
-        .iter()
-        .any(|m| m["method"] == "window/showDocument"));
+    assert!(
+        !received
+            .iter()
+            .any(|m| m["method"] == "window/showDocument")
+    );
     assert!(!dir.join("AbbreviationView.md").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -717,10 +937,12 @@ fn view_commands_report_open_failures_and_protocol_errors() {
         let completed = proxy.receive_until(|r| r.iter().any(|m| m["id"] == id));
         let response = completed.iter().find(|m| m["id"] == id).unwrap();
         assert_eq!(response["error"]["code"], -32803);
-        assert!(response["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("Cannot open"));
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Cannot open")
+        );
     }
     assert!(!dir.join("InfoView.opened").exists());
     let _ = std::fs::remove_dir_all(&dir);
@@ -744,10 +966,12 @@ fn reference_command_reports_write_failures_and_does_not_overwrite_the_infoview(
                 "capabilities": {"window": {"showDocument": {"support": true}}}
             }}),
         ]);
-        assert!(proxy
-            .receive_until(|r| r.iter().any(|m| m["id"] == 1))
-            .iter()
-            .any(|m| m["id"] == 1));
+        assert!(
+            proxy
+                .receive_until(|r| r.iter().any(|m| m["id"] == 1))
+                .iter()
+                .any(|m| m["id"] == 1)
+        );
         let infoview = std::fs::read(&goals).unwrap();
         if !collision {
             std::fs::create_dir(&path).unwrap();
@@ -756,13 +980,17 @@ fn reference_command_reports_write_failures_and_does_not_overwrite_the_infoview(
         let received = proxy.receive_until(|r| r.iter().any(|m| m["id"] == 2));
         let response = received.iter().find(|m| m["id"] == 2).unwrap();
         assert_eq!(response["error"]["code"], -32803);
-        assert!(response["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("Cannot write"));
-        assert!(!received
-            .iter()
-            .any(|m| m["method"] == "window/showDocument"));
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Cannot write")
+        );
+        assert!(
+            !received
+                .iter()
+                .any(|m| m["method"] == "window/showDocument")
+        );
         assert_eq!(std::fs::read(&goals).unwrap(), infoview);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -926,8 +1154,7 @@ fn disabled_abbreviations_leave_completion_capabilities_and_requests_unchanged()
     ]);
     let received = proxy.receive_until(|r| (1..=2).all(|id| r.iter().any(|m| m["id"] == id)));
     assert_eq!(
-        received.iter().find(|m| m["id"] == 1).unwrap()["result"]["capabilities"]
-            ["completionProvider"],
+        received.iter().find(|m| m["id"] == 1).unwrap()["result"]["capabilities"]["completionProvider"],
         json!({
             "resolveProvider": true, "triggerCharacters": ["."]
         })

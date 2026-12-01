@@ -38,7 +38,13 @@ Elan installation is separate and **disabled by default**. Setting `elan_auto_in
 
 ### InfoView
 
-InfoView shows proof goals, expected types, and messages at the cursor and throughout the file. Changed goal lines are marked with `-- ✱`. Tactic goals also appear on hover.
+InfoView shows proof goals, local hypotheses, expected types, and messages at the cursor and throughout the file. It uses Lean's structured RPCs, including the server's tactic changes: `-- +` marks inserted items, `-- −` removed items, and `-- ✱` changed expressions. Servers without these RPCs fall back to plain goals. Tactic goals also appear on hover.
+
+Set `infoview.show_instances`, `show_types`, `show_inaccessible`, or `show_let_values` to `false` to hide those parts of the structured context. All are shown by default. Messages retain their full text; the file-wide list shows up to 50 messages with source positions. InfoView keeps the previous goals while updating and reports request failures separately from positions with no information.
+
+Structured messages also preserve embedded expressions, goals, and traces. Markdown shows available trace text and marks children that require interactive expansion. Unsupported servers retain ordinary diagnostic messages.
+
+With structured InfoView enabled, Lean represents traces as `(trace)` in Zed's ordinary diagnostics; read their contents in InfoView.
 
 InfoView uses a generated Markdown file in Zed's Markdown preview. It opens once per project; Zed restores it with the layout afterward. Move it into a right-hand split for side-by-side use. To reopen it, use [Open InfoView](#commands) or open `.lake/InfoView.md`.
 
@@ -137,6 +143,10 @@ All settings in this table belong in `lsp.lean4-lsp.settings`. Dots indicate nes
 | `infoview.file`          | `.lake/InfoView.md` | Set the output path. The default is relative to `lean_project_dir`, or the worktree root if unset. Explicit relative paths start at the worktree root. |
 | `infoview.auto_open`     | `true`              | Open InfoView on first use; `false` still allows manual opening and file updates.                                                                      |
 | `infoview.hover`         | `true`              | Show tactic goals on hover while InfoView is enabled.                                                                                                  |
+| `infoview.show_instances` | `true`             | Show typeclass instance hypotheses in structured goals and expected types.                                                                             |
+| `infoview.show_types`     | `true`             | Show type and proposition parameters in the local context.                                                                                             |
+| `infoview.show_inaccessible` | `true`          | Show inaccessible hypothesis names (marked with `✝`).                                                                                                  |
+| `infoview.show_let_values` | `true`            | Show the values of local definitions alongside their types.                                                                                           |
 | `abbreviations`          | `true`              | Enable Unicode input, completions, and Unicode hover hints.                                                                                            |
 | `declaration_status`     | `true`              | Enhance diagnostics with proof status and compact suggestions.                                                                                         |
 | `lean_project_dir`       | unset               | Select a nested Lean project.                                                                                                                          |
@@ -147,6 +157,13 @@ All settings in this table belong in `lsp.lean4-lsp.settings`. Dots indicate nes
 
 **Custom binaries:** Set `lsp.lean4-lsp.binary.path` and `binary.arguments` to override the Lake command, for example a Lake path with arguments `["serve", "--"]`. This overrides automatic Lake detection and the `lean_project_dir` argument. For a local proxy, build with `cargo build -p lean-proxy --release` and set `proxy.path` to `target/release/lean-proxy` (`lean-proxy.exe` on Windows). Relative `proxy.path` values start at the worktree root; explicit binaries must exist and be runnable.
 
+## To-Do List
+
+- Tree-sitter-lean is experimental now and needs improvement
+- Implement infoview like [VSCode](https://github.com/leanprover/vscode-lean4) with Rust
+
 ## Development
 
 See [Developing Extensions](https://zed.dev/docs/extensions/developing-extensions) for loading a development extension. Run `cargo test --workspace` to check both the extension and proxy.
+
+The proxy exposes a separate Rust channel for native views: snapshots, expression information, source navigation, and lazy trace expansion. See [InfoView backend](proxy/INFOVIEW.md) for its API and lifecycle. The shipped view remains Markdown; a GPUI window is not included yet.

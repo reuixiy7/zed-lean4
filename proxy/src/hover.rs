@@ -28,6 +28,8 @@ pub struct Hover {
     waiting: HoverWait,
     source: Option<Source>,
     hint: Option<Hint>,
+    /// The companion request is cancelled when the hover no longer needs it.
+    goal_request: Option<RequestId>,
 }
 
 struct Source {
@@ -109,6 +111,7 @@ pub fn start(shared: &Shared, id: &Value, params: &Value, table: Option<&Table>)
             },
             source,
             hint,
+            goal_request: None,
         },
     );
     drop(state);
@@ -119,7 +122,30 @@ pub fn start(shared: &Shared, id: &Value, params: &Value, table: Option<&Table>)
         "textDocument": params.get("textDocument"),
         "position": params.get("position"),
     });
-    shared.request_server("$/lean/plainGoal", params, Pending::Hover(client_id));
+    let goal_request = shared.request_server(
+        "$/lean/plainGoal",
+        params,
+        Pending::Hover(client_id.clone()),
+    );
+    let mut state = shared.state();
+    if let Some(hover) = state.hovers.get_mut(&client_id) {
+        hover.goal_request = Some(goal_request);
+    } else {
+        // A fast response may already have completed this hover.
+        drop(state);
+        shared.cancel_server([goal_request]);
+    }
+}
+
+/// Stops enriching a cancelled client hover without swallowing its LSP response.
+pub(crate) fn cancel(shared: &Shared, id: &RequestId) {
+    let cancelled = shared.state().hovers.remove(id);
+    if let Some(hover) = cancelled {
+        shared.cancel_server(hover.goal_request);
+        if let HoverWait::Response(response) = hover.waiting {
+            shared.send_client(&response);
+        }
+    }
 }
 
 /// Whether `id` is a hover response the proxy is waiting for.
@@ -182,11 +208,13 @@ pub fn timer(shared: &Shared, deadlines: Receiver<(Instant, RequestId)>) {
 
 fn expire(shared: &Shared, id: &RequestId) {
     let expired = shared.state().hovers.remove(id);
-    if let Some(mut hover) = expired
-        && let HoverWait::Response(response) =
+    if let Some(mut hover) = expired {
+        shared.cancel_server(hover.goal_request.take());
+        if let HoverWait::Response(response) =
             std::mem::replace(&mut hover.waiting, HoverWait::Nothing)
-    {
-        send(shared, hover, response, &Value::Null);
+        {
+            send(shared, hover, response, &Value::Null);
+        }
     }
 }
 
@@ -475,6 +503,65 @@ mod tests {
             assert!(text.starts_with("native"));
             assert_eq!(text.contains("⊢ True"), order != "timeout");
             assert!(shared.state().hovers.is_empty());
+        }
+    }
+
+    #[test]
+    fn timeout_cancels_the_companion_request_and_keeps_unicode_hints() {
+        let output = Output::default();
+        let server = Output::default();
+        let shared = Shared::new(
+            crate::Config::new("unused.md".into()),
+            output.clone(),
+            server.clone(),
+            mpsc::channel().0,
+            mpsc::channel().0,
+        );
+        shared.state().documents.open(&opened());
+        let id = RequestId::of(&json!(1));
+        start(&shared, &json!(1), &request(), Some(&Table::load()));
+        let companion_id = server.messages()[0]["id"].clone();
+        arrive(
+            &shared,
+            id.clone(),
+            HoverWait::Response(json!({"id": 1, "result": {"contents": "native"}})),
+        );
+        expire(&shared, &id);
+
+        assert!(shared.state().pending.is_empty());
+        assert!(shared.state().hovers.is_empty());
+        let requests = server.messages();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1]["method"], "$/cancelRequest");
+        assert_eq!(requests[1]["params"]["id"], companion_id);
+        let responses = output.messages();
+        assert_eq!(responses.len(), 1);
+        let text = responses[0]["result"]["contents"]["value"]
+            .as_str()
+            .unwrap();
+        assert!(text.starts_with("native") && text.contains("Unicode input"));
+        arrive(&shared, id, HoverWait::Goal(json!({"goals": ["late"]})));
+        assert_eq!(output.messages().len(), 1);
+    }
+
+    #[test]
+    fn cancellation_preserves_exactly_one_native_response_in_either_order() {
+        for response_first in [false, true] {
+            let (shared, output) = setup(true);
+            let id = RequestId::of(&json!(1));
+            start(&shared, &json!(1), &request(), Some(&Table::load()));
+            let response = json!({"id": 1, "result": {"contents": "native"}});
+            if response_first {
+                arrive(&shared, id.clone(), HoverWait::Response(response.clone()));
+            }
+            cancel(&shared, &id);
+            assert!(shared.state().pending.is_empty());
+            assert!(shared.state().hovers.is_empty());
+            if !response_first {
+                arrive(&shared, id.clone(), HoverWait::Response(response.clone()));
+            }
+            arrive(&shared, id, HoverWait::Goal(json!({"goals": ["late"]})));
+            assert_eq!(output.messages(), [response]);
         }
     }
 

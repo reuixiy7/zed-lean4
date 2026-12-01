@@ -7,7 +7,8 @@ use crate::abbrev::completion;
 use crate::commands;
 use crate::framing;
 use crate::hover::{self, HoverWait};
-use crate::lsp::{Diagnostic, text_document_uri};
+use crate::lsp::{Diagnostic, response_result, text_document_uri};
+use crate::rpc::References;
 use crate::shared::{Event, Pending, Shared};
 use crate::status;
 use serde_json::Value;
@@ -34,16 +35,45 @@ pub fn forward(shared: &Shared, input: impl Read) -> io::Result<()> {
                 continue;
             }
             if let Some(pending) = pending {
-                let result = match msg.value() {
-                    Value::Object(mut response) => response.remove("result"),
-                    _ => None,
-                };
-                let result = result.unwrap_or_default();
+                let result = response_result(msg.value());
                 match pending {
-                    Pending::Goal(kind) => shared.event(Event::Goal { id, kind, result }),
-                    Pending::Hover(client_id) => {
-                        hover::arrive(shared, client_id, HoverWait::Goal(result))
+                    Pending::Goal(kind) => shared.event(Event::Goal {
+                        id,
+                        kind,
+                        result,
+                        session: None,
+                    }),
+                    Pending::RpcConnect(uri) => shared.event(Event::Connected { id, uri, result }),
+                    Pending::RpcGoal { kind, session } => shared.event(Event::Goal {
+                        id,
+                        kind,
+                        result,
+                        session: Some(session),
+                    }),
+                    Pending::RpcDiagnostics(session) => {
+                        shared.event(Event::InteractiveDiagnostics {
+                            id,
+                            result,
+                            session,
+                        });
                     }
+                    Pending::RpcView(session) => {
+                        shared.event(Event::ViewResult {
+                            id,
+                            result,
+                            session,
+                        });
+                    }
+                    Pending::DiscardRpc(session) => {
+                        if let Ok(value) = result {
+                            References::new(session, &value).release(shared);
+                        }
+                    }
+                    Pending::Hover(client_id) => hover::arrive(
+                        shared,
+                        client_id,
+                        HoverWait::Goal(result.unwrap_or_default()),
+                    ),
                 }
             } else if shared.owns_request(&id) {
                 // Cancellation does not suppress Lean's eventual response.
@@ -111,7 +141,12 @@ fn on_diagnostics(shared: &Shared, msg: &Value) {
             .collect(),
         _ => return,
     };
-    shared.event(Event::Diagnostics { uri, diagnostics });
+    let version = msg.pointer("/params/version").and_then(Value::as_i64);
+    shared.event(Event::Diagnostics {
+        uri,
+        version,
+        diagnostics,
+    });
 }
 
 fn on_file_progress(shared: &Shared, msg: &Value) {
@@ -127,7 +162,15 @@ fn on_file_progress(shared: &Shared, msg: &Value) {
         .min();
     shared.event(Event::Progress {
         uri: uri.to_owned(),
+        version: params
+            .pointer("/textDocument/version")
+            .and_then(Value::as_i64),
         line,
+        fatal: params["processing"].as_array().is_some_and(|ranges| {
+            ranges
+                .iter()
+                .any(|range| range.get("kind").and_then(Value::as_u64) == Some(2))
+        }),
     });
 }
 
@@ -167,12 +210,12 @@ mod tests {
         let success = shared.request_server(
             "$/lean/plainGoal",
             Value::Null,
-            Pending::Goal(GoalKind::Plain),
+            Pending::Goal(GoalKind::Tactic),
         );
         let error = shared.request_server(
             "$/lean/plainGoal",
             Value::Null,
-            Pending::Goal(GoalKind::Plain),
+            Pending::Goal(GoalKind::Tactic),
         );
         shared.cancel_server([success.clone(), error.clone()]);
         assert!(shared.state().pending.is_empty());
@@ -202,6 +245,89 @@ mod tests {
         assert!(framing::read_message(&mut reader).unwrap().is_none());
         assert!(!shared.owns_request(&RequestId::own(0)));
         assert!(!shared.owns_request(&RequestId::own(100)));
+    }
+
+    #[test]
+    fn goal_errors_are_delivered_without_turning_into_null() {
+        let (tx, rx) = mpsc::channel();
+        let shared = Shared::new(
+            crate::Config::new("unused.md".into()),
+            io::sink(),
+            io::sink(),
+            tx,
+            mpsc::channel().0,
+        );
+        let id = shared.request_server(
+            "$/lean/plainGoal",
+            Value::Null,
+            Pending::Goal(GoalKind::Tactic),
+        );
+        let mut input = Vec::new();
+        framing::write_message(
+            &mut input,
+            &json!({"jsonrpc":"2.0", "id":id.to_value(),
+            "error":{"code":-32902, "message":"worker crashed"}}),
+        )
+        .unwrap();
+        forward(&shared, Cursor::new(input)).unwrap();
+        let Event::Goal {
+            result: Err(error), ..
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("expected an error event")
+        };
+        assert!(error.stopped());
+        assert_eq!(error.message, "worker crashed");
+    }
+
+    #[test]
+    fn cancelled_rpc_success_releases_duplicate_references_and_stays_internal() {
+        let client = Output::default();
+        let server = Output::default();
+        let (tx, rx) = mpsc::channel();
+        let shared = Shared::new(
+            crate::Config::new("unused.md".into()),
+            client.clone(),
+            server.clone(),
+            tx,
+            mpsc::channel().0,
+        );
+        let session = crate::rpc::Session {
+            uri: "file:///A.lean".into(),
+            id: "123".into(),
+        };
+        let id = shared.request_server(
+            "$/lean/rpc/call",
+            Value::Null,
+            Pending::RpcGoal {
+                kind: GoalKind::Tactic,
+                session,
+            },
+        );
+        shared.cancel_server([id.clone()]);
+        let mut input = Vec::new();
+        framing::write_message(
+            &mut input,
+            &json!({"jsonrpc":"2.0", "id":id.to_value(),
+            "result":{"refs":[{"p":"1"},{"p":"1"},{"__rpcref":"2"}]}}),
+        )
+        .unwrap();
+        forward(&shared, Cursor::new(input)).unwrap();
+        assert!(client.0.lock().unwrap().is_empty());
+        assert!(rx.try_recv().is_err());
+        assert!(shared.state().pending.is_empty());
+        let bytes = server.0.lock().unwrap().clone();
+        let mut reader = Cursor::new(bytes);
+        let mut release = None;
+        while let Some(msg) = framing::read_message(&mut reader).unwrap() {
+            if msg.method() == Some("$/lean/rpc/release") {
+                release = Some(msg.value());
+            }
+        }
+        assert_eq!(
+            release.unwrap()["params"]["refs"],
+            json!([{"p":"1"},{"p":"1"},{"__rpcref":"2"}])
+        );
     }
 
     #[test]

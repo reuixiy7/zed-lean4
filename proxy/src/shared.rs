@@ -4,29 +4,38 @@
 use crate::document::Documents;
 use crate::framing;
 use crate::hover::Hover;
-use crate::lsp::{self, Cursor, Diagnostic, RequestId};
+use crate::lsp::{self, Cursor, Diagnostic, RequestId, ResponseResult};
+use crate::rpc::Session;
+use crate::view::{Action, Hub, Reply};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GoalKind {
-    /// `$/lean/plainGoal` at the cursor.
-    Plain = 0,
-    /// `$/lean/plainTermGoal` at the cursor.
-    Term = 1,
-    /// `$/lean/plainGoal` at the start of the cursor line (state before the tactic).
-    Before = 2,
+    /// Tactic goals at the cursor.
+    Tactic,
+    /// Expected type at the cursor.
+    Term,
 }
 
 /// What a request of ours to the server is for.
 pub enum Pending {
     Goal(GoalKind),
+    RpcConnect(String),
+    RpcGoal {
+        kind: GoalKind,
+        session: Session,
+    },
+    RpcDiagnostics(Session),
+    RpcView(Session),
+    /// A cancelled RPC can still return references that we must release.
+    DiscardRpc(Session),
     /// The goal for the client's hover request with this id.
     Hover(RequestId),
 }
@@ -55,18 +64,44 @@ pub enum Event {
     },
     Diagnostics {
         uri: String,
+        version: Option<i64>,
         diagnostics: Vec<Diagnostic>,
     },
     /// The first line Lean is still elaborating; `None` once done.
     Progress {
         uri: String,
+        version: Option<i64>,
         line: Option<u64>,
+        fatal: bool,
     },
     Goal {
         id: RequestId,
         kind: GoalKind,
-        result: Value,
+        result: ResponseResult,
+        session: Option<Session>,
     },
+    Connected {
+        id: RequestId,
+        uri: String,
+        result: ResponseResult,
+    },
+    InteractiveDiagnostics {
+        id: RequestId,
+        result: ResponseResult,
+        session: Session,
+    },
+    ViewRequest {
+        id: u64,
+        action: Action,
+        reply: Sender<Result<Reply, crate::lsp::ResponseError>>,
+    },
+    CancelView(u64),
+    ViewResult {
+        id: RequestId,
+        result: ResponseResult,
+        session: Session,
+    },
+    Stopped(Sender<()>),
 }
 
 #[derive(Default)]
@@ -89,7 +124,7 @@ pub struct State {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct GoalTarget {
     pub cursor: Cursor,
-    version: Option<i64>,
+    pub(crate) version: Option<i64>,
     generation: u64,
 }
 
@@ -120,6 +155,8 @@ type Out = Mutex<Box<dyn Write + Send>>;
 
 pub struct Shared {
     pub config: crate::Config,
+    pub view: Arc<Hub>,
+    pub view_enabled: bool,
     state: Mutex<State>,
     to_client: Out,
     to_server: Out,
@@ -138,6 +175,8 @@ impl Shared {
     ) -> Self {
         Self {
             config,
+            view: Arc::new(Hub::default()),
+            view_enabled: false,
             state: Mutex::default(),
             to_client: Mutex::new(Box::new(to_client)),
             to_server: Mutex::new(Box::new(to_server)),
@@ -221,7 +260,26 @@ impl Shared {
         let cancelled: Vec<RequestId> = {
             let mut state = self.state();
             ids.into_iter()
-                .filter(|id| state.pending.remove(id).is_some())
+                .filter(|id| match state.pending.remove(id) {
+                    Some(
+                        Pending::RpcGoal { session, .. }
+                        | Pending::RpcDiagnostics(session)
+                        | Pending::RpcView(session),
+                    ) => {
+                        state
+                            .pending
+                            .insert(id.clone(), Pending::DiscardRpc(session));
+                        true
+                    }
+                    Some(Pending::DiscardRpc(session)) => {
+                        state
+                            .pending
+                            .insert(id.clone(), Pending::DiscardRpc(session));
+                        false
+                    }
+                    Some(_) => true,
+                    None => false,
+                })
                 .collect()
         };
         for id in cancelled {
@@ -230,6 +288,21 @@ impl Shared {
                 json!({"id": id.to_value()}),
             ));
         }
+    }
+
+    pub fn discarded_rpc(&self, session: &Session) -> usize {
+        self.state()
+            .pending
+            .values()
+            .filter(|pending| matches!(pending, Pending::DiscardRpc(s) if s == session))
+            .count()
+    }
+
+    /// Stop renewing abandoned sessions; Lean expires their remaining references.
+    pub fn retire_rpc(&self, session: &Session) {
+        self.state()
+            .pending
+            .retain(|_, pending| !matches!(pending, Pending::DiscardRpc(s) if s == session));
     }
 }
 

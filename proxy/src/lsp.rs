@@ -1,8 +1,57 @@
 //! The LSP shapes the proxy works with: request ids, positions, diagnostics, and
 //! JSON-RPC envelopes. Everything else is forwarded without being looked at.
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fmt;
+
+/// Errors remain distinct from a successful `null` (no information at this position).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResponseError {
+    pub code: i64,
+    pub message: String,
+}
+
+impl ResponseError {
+    pub fn invalid(message: impl Into<String>) -> Self {
+        Self {
+            code: -32603,
+            message: message.into(),
+        }
+    }
+
+    pub fn unsupported(&self) -> bool {
+        self.code == -32601
+    }
+    pub fn modified(&self) -> bool {
+        matches!(self.code, -32800 | -32801)
+    }
+    pub fn reconnect(&self) -> bool {
+        self.code == -32900
+    }
+    pub fn stopped(&self) -> bool {
+        matches!(self.code, -32901 | -32902)
+    }
+}
+
+pub type ResponseResult = Result<Value, ResponseError>;
+
+pub fn response_result(mut response: Value) -> ResponseResult {
+    if let Some(error) = response.get("error") {
+        return Err(ResponseError {
+            code: error.get("code").and_then(Value::as_i64).unwrap_or(-32603),
+            message: error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("Invalid error response from Lean")
+                .to_owned(),
+        });
+    }
+    response
+        .as_object_mut()
+        .and_then(|r| r.remove("result"))
+        .ok_or_else(|| ResponseError::invalid("Missing result in Lean response"))
+}
 
 /// Prefix of ids of requests sent by the proxy itself, so they never collide with
 /// ids chosen by Zed or by the Lean server.
@@ -43,7 +92,7 @@ impl fmt::Debug for RequestId {
 }
 
 /// A zero-based position; `character` counts UTF-16 code units.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Position {
     pub line: u64,
     pub character: u64,
@@ -63,7 +112,7 @@ impl Position {
 }
 
 /// A document and a position in it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cursor {
     pub uri: String,
     pub pos: Position,
@@ -89,11 +138,12 @@ pub fn lean_tags(d: &serde_json::Map<String, Value>) -> impl Iterator<Item = u64
 }
 
 /// The part of a diagnostic the infoview shows.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diagnostic {
     pub severity: Severity,
     pub start: Position,
     pub end_line: u64,
+    pub end_character: u64,
     pub message: String,
     /// Not shown as a regular diagnostic (`isSilent`); only at the cursor.
     pub silent: bool,
@@ -101,7 +151,7 @@ pub struct Diagnostic {
     pub accomplished: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Severity {
     Error = 1,
     Warning = 2,
@@ -111,8 +161,14 @@ pub enum Severity {
 
 impl Diagnostic {
     pub fn from_json(value: &Value) -> Option<Self> {
-        let start = Position::from_json(value.pointer("/range/start")?)?;
-        let end_line = value.pointer("/range/end/line")?.as_u64()?;
+        // Lean's fullRange is the enclosing command, whereas range can be only
+        // an underline. Like the official InfoView, show messages over fullRange.
+        let range = value
+            .get("fullRange")
+            .filter(|range| !range.is_null())
+            .or_else(|| value.get("range"))?;
+        let start = Position::from_json(range.get("start")?)?;
+        let end = Position::from_json(range.get("end")?)?;
         let severity = match value.get("severity").and_then(Value::as_u64) {
             Some(1) => Severity::Error,
             Some(2) => Severity::Warning,
@@ -127,7 +183,8 @@ impl Diagnostic {
         Some(Self {
             severity,
             start,
-            end_line,
+            end_line: end.line,
+            end_character: end.character,
             message,
             silent,
             accomplished,
@@ -135,7 +192,10 @@ impl Diagnostic {
     }
 
     pub fn covers_line(&self, line: u64) -> bool {
-        self.start.line <= line && line <= self.end_line
+        self.start.line <= line
+            && (line < self.end_line
+                || (line == self.end_line
+                    && (self.end_character > 0 || self.start.line == self.end_line)))
     }
 }
 
@@ -168,6 +228,17 @@ mod tests {
     }
 
     #[test]
+    fn successful_null_is_distinct_from_errors_and_missing_results() {
+        assert_eq!(response_result(json!({"result": null})), Ok(Value::Null));
+        let error = response_result(json!({"error": {"code": -32801,
+            "message": "content changed"}}))
+        .unwrap_err();
+        assert!(error.modified());
+        assert_eq!(error.message, "content changed");
+        assert!(response_result(json!({"jsonrpc":"2.0", "id": 1})).is_err());
+    }
+
+    #[test]
     fn diagnostic_from_json() {
         let d = json!({"severity": 2, "message": "m",
             "range": {"start": {"line": 1, "character": 2}, "end": {"line": 3, "character": 0}}});
@@ -180,7 +251,20 @@ mod tests {
                 character: 2
             }
         );
-        assert!(d.covers_line(3) && !d.covers_line(4));
+        assert!(d.covers_line(2) && !d.covers_line(3));
         assert_eq!(d.message, "m");
+    }
+
+    #[test]
+    fn lean_messages_follow_the_full_command_range_and_exclude_the_next_line() {
+        let diag = Diagnostic::from_json(&json!({"message":"unsolved goals",
+            "range":{"start":{"line":2,"character":5},"end":{"line":2,"character":8}},
+            "fullRange":{"start":{"line":1,"character":0},"end":{"line":5,"character":0}}
+        }))
+        .unwrap();
+        assert_eq!(diag.start.line, 1);
+        assert!(diag.covers_line(1));
+        assert!(diag.covers_line(4));
+        assert!(!diag.covers_line(5));
     }
 }

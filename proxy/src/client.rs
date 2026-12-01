@@ -73,6 +73,11 @@ pub fn forward(shared: &Shared, input: impl Read) -> io::Result<()> {
                 }
                 if shared.config.status {
                     status::announce_silent(&mut value["params"]);
+                }
+                if shared.config.infoview {
+                    crate::rpc::announce(&mut value["params"]);
+                }
+                if shared.config.status || shared.config.infoview {
                     shared.send_server(&value);
                     continue;
                 }
@@ -116,7 +121,17 @@ pub fn forward(shared: &Shared, input: impl Read) -> io::Result<()> {
                 }
             }
             "textDocument/documentHighlight" => track_cursor(shared, params, "/position"),
-            "textDocument/codeAction" => track_cursor(shared, params, "/range/start"),
+            "textDocument/codeAction" => {
+                // Source actions requested on save need not refer to the cursor.
+                if params.pointer("/context/only").is_none() {
+                    track_cursor(shared, params, "/range/start");
+                }
+            }
+            "$/cancelRequest" => {
+                if let Some(id) = params.get("id") {
+                    hover::cancel(shared, &RequestId::of(id));
+                }
+            }
             "textDocument/hover" => {
                 if let Some(id) = msg.request_id() {
                     hover::start(shared, id, params, input.abbreviations.as_ref());
@@ -164,6 +179,7 @@ fn observed(shared: &Shared, method: &str) -> bool {
         | "textDocument/didClose"
         | "textDocument/documentHighlight"
         | "textDocument/codeAction"
+        | "$/cancelRequest"
         | "workspace/executeCommand" => true,
         "textDocument/hover" => shared.config.goal_hover() || shared.config.abbreviations,
         "textDocument/completion" | "completionItem/resolve" => shared.config.abbreviations,
@@ -253,4 +269,87 @@ fn abbreviation_edit(shared: &Shared, input: &Input, params: &Value) -> Option<V
         json!({"changes": {uri: [edit]}})
     };
     Some(json!({"label": "Lean abbreviation", "edit": edit}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    fn shared() -> Shared {
+        Shared::new(
+            crate::Config::new("unused.md".into()),
+            io::sink(),
+            io::sink(),
+            mpsc::channel().0,
+            mpsc::channel().0,
+        )
+    }
+
+    fn send(shared: &Shared, message: &Value) {
+        let mut bytes = Vec::new();
+        framing::write_message(&mut bytes, message).unwrap();
+        forward(shared, io::Cursor::new(bytes)).unwrap();
+    }
+
+    #[test]
+    fn background_code_actions_do_not_move_the_infoview_cursor() {
+        let shared = shared();
+        let cursor = Cursor {
+            uri: "file:///A.lean".into(),
+            pos: Position {
+                line: 5,
+                character: 3,
+            },
+        };
+        shared.state().set_cursor(Some(cursor.clone()));
+        let target = shared.goal_target();
+        let mut request = json!({"jsonrpc": "2.0", "id": 1,
+        "method": "textDocument/codeAction", "params": {
+            "textDocument": {"uri": cursor.uri},
+            "range": {"start": {"line": 0, "character": 0},
+                      "end": {"line": 20, "character": 0}},
+            "context": {"diagnostics": [], "only": ["source.fixAll"]}
+        }});
+        send(&shared, &request);
+        assert_eq!(shared.goal_target(), target);
+        request["params"]["context"]["only"] = json!([]);
+        send(&shared, &request);
+        assert_eq!(shared.goal_target(), target);
+
+        request["params"]["context"]
+            .as_object_mut()
+            .unwrap()
+            .remove("only");
+        send(&shared, &request);
+        assert_eq!(
+            shared.goal_target().unwrap().cursor.pos,
+            Position {
+                line: 0,
+                character: 0
+            }
+        );
+    }
+
+    #[test]
+    fn forwarding_hover_cancellation_cleans_up_its_companion_request() {
+        let shared = shared();
+        hover::start(
+            &shared,
+            &json!(12),
+            &json!({
+                "textDocument": {"uri": "file:///A.lean"},
+                "position": {"line": 0, "character": 0}
+            }),
+            None,
+        );
+        assert_eq!(shared.state().pending.len(), 1);
+        send(
+            &shared,
+            &json!({"jsonrpc": "2.0", "method": "$/cancelRequest",
+            "params": {"id": 12}}),
+        );
+        assert!(shared.state().hovers.is_empty());
+        assert!(shared.state().pending.is_empty());
+    }
 }
