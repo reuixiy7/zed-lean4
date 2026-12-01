@@ -66,4 +66,10 @@ Lean then represents trace embeds as `(trace)` in ordinary LSP diagnostics. Thei
 
 Markdown renders embedded expressions and goals, widget text alternatives, and trace children already supplied by Lean. Lazy children remain on demand for an interactive frontend. Rendering limits depth, node count, and character count, and labels truncated content. It never eagerly expands a trace tree.
 
-The current integration does not provide a GPUI window, mouse-event bridge for Markdown, pinned positions, or arbitrary React widgets. The channel supplies expression queries, navigation targets, and trace expansion for a native frontend to connect to its own events.
+The header and message positions link to their Lean source. Messages use the diagnostic's actual range for navigation and its enclosing `fullRange` for cursor coverage. Known source links do not need an RPC query.
+
+Structured goals and messages collect visible expression references and show **Definitions** links outside their Lean code blocks. Since Markdown preview has no extension callback for expression clicks, the worker prefetches definition locations after 250 ms of stability, with at most 32 unique references per displayed snapshot and four concurrent calls. Missing definitions are cached as well. Queries do not block goal display; completed links are written in short batches. Cursor, version, session, or source-data changes cancel old lookups before releasing their source references. Navigation uses `targetSelectionRange`, rather than the whole declaration's range.
+
+Links use encoded local paths relative to the Markdown file where possible. Open source buffers supply the UTF-16-to-Zed-column conversion, including unsaved edits. Unopened targets link to the definition's line without guessing its column or reading source files from disk.
+
+The current integration does not provide a GPUI window, arbitrary mouse-event callbacks for Markdown, expression popups, pinned positions, or arbitrary React widgets. Markdown navigation uses ordinary precomputed file links; the channel supplies queries and trace expansion for a native frontend to connect to its own events.

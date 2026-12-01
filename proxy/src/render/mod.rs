@@ -6,15 +6,112 @@
 //! - request errors, messages at the cursor line and all file messages (`messages`).
 
 mod code;
+mod expressions;
 mod goals;
 mod interactive;
+mod links;
 mod messages;
+#[cfg(test)]
+mod navigation_tests;
 
 pub use crate::infoview::Goals;
 pub use code::hover_goals;
 
-use crate::infoview::{GoalFilters, InteractiveDiagnostic};
+use crate::document::Document;
+use crate::infoview::{GoalFilters, InteractiveDiagnostic, SourcePosition, TaggedText};
 use crate::lsp::{Diagnostic, ResponseError};
+use crate::navigation::{Definitions, MAX_REFERENCES, reference_key};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+
+/// Source buffers keep links accurate even when their contents are unsaved.
+pub type SourceBuffers = HashMap<String, Arc<Document>>;
+
+#[derive(Default)]
+pub struct Links<'a> {
+    source: Option<(&'a str, &'a Path, &'a SourceBuffers)>,
+    definitions: Option<&'a Definitions>,
+    references: Vec<Value>,
+    seen: HashSet<String>,
+    limited: bool,
+}
+
+impl<'a> Links<'a> {
+    pub fn new(
+        uri: &'a str,
+        markdown_file: &'a Path,
+        buffers: &'a SourceBuffers,
+        definitions: &'a Definitions,
+    ) -> Self {
+        Self {
+            source: Some((uri, markdown_file, buffers)),
+            definitions: Some(definitions),
+            ..Self::default()
+        }
+    }
+
+    fn location(&self, label: &str, uri: &str, position: SourcePosition) -> Option<String> {
+        let (_, markdown_file, buffers) = self.source?;
+        let line = buffers
+            .get(uri)
+            .map(|document| document.line(position.line));
+        links::source_link(label, uri, &position, markdown_file, line)
+    }
+
+    fn source(&self, label: &str, position: SourcePosition) -> Option<String> {
+        self.location(label, self.source?.0, position)
+    }
+
+    /// Links live outside fenced code so Zed can make them clickable.
+    fn tagged<'b>(&mut self, out: &mut String, texts: impl IntoIterator<Item = &'b TaggedText>) {
+        if self.source.is_none() {
+            return;
+        }
+        let expressions = expressions::collect_many(texts);
+        let mut rendered = Vec::new();
+        let mut seen_links = HashSet::new();
+        for expression in expressions {
+            let Some(key) = reference_key(&expression.info) else {
+                continue;
+            };
+            if !self.seen.contains(&key) {
+                if self.seen.len() < MAX_REFERENCES {
+                    self.seen.insert(key.clone());
+                    self.references.push(expression.info);
+                } else {
+                    self.limited = true;
+                }
+            }
+            let Some(locations) = self
+                .definitions
+                .and_then(|definitions| definitions.get(&key))
+            else {
+                continue;
+            };
+            if let Some(link) = locations.iter().find_map(|location| {
+                self.location(
+                    &expression.label,
+                    &location.target_uri,
+                    location.target_selection_range.start,
+                )
+            }) && seen_links.insert(link.clone())
+            {
+                rendered.push(link);
+            }
+        }
+        if !rendered.is_empty() {
+            out.push_str("Definitions: ");
+            out.push_str(&rendered.join(" · "));
+            out.push_str("\n\n");
+        }
+    }
+
+    pub fn into_references(self) -> Vec<Value> {
+        self.references
+    }
+}
 
 pub struct View<'a> {
     /// Display name of the file, e.g. `Mathlib/Foo.lean`.
@@ -38,11 +135,11 @@ pub struct View<'a> {
 
 pub const PLACEHOLDER: &str = "_Move the cursor inside a Lean file to see goals._\n";
 
-pub fn render(view: &View) -> String {
+pub fn render(view: &View, links: &mut Links<'_>) -> String {
     let mut out = String::new();
     let messages = messages::Messages::new(view.diagnostics, view.interactive_diagnostics);
-    header(&mut out, view, &messages);
-    let goals = goals::render(&mut out, view.goals, view.filters);
+    header(&mut out, view, &messages, links);
+    let goals = goals::render(&mut out, view.goals, view.filters, links);
     if let Some(error) = view.error {
         out.push_str("## InfoView request failed\n\n");
         code::push_code(
@@ -50,21 +147,30 @@ pub fn render(view: &View) -> String {
             &format!("{} (code {})", error.message, error.code),
         );
     }
-    let at_cursor = messages.at_cursor(&mut out, view.line);
+    let at_cursor = messages.at_cursor(&mut out, view.line, links);
     if !goals && !at_cursor && !view.stale && view.error.is_none() {
         out.push_str("_No info at cursor._\n\n");
     }
-    messages.all(&mut out);
+    messages.all(&mut out, links);
+    if links.limited || links.references.len() == MAX_REFERENCES {
+        out.push_str("_Definition lookups are limited to 32 expressions per view._\n\n");
+    }
     out
 }
 
-fn header(out: &mut String, view: &View, messages: &messages::Messages<'_>) {
-    let mut parts = vec![format!(
-        "`{}:{}:{}`",
-        view.file,
-        view.line + 1,
-        view.character + 1
-    )];
+fn header(out: &mut String, view: &View, messages: &messages::Messages<'_>, links: &Links<'_>) {
+    let position = format!("{}:{}:{}", view.file, view.line + 1, view.character + 1);
+    let mut parts = vec![
+        links
+            .source(
+                &position,
+                SourcePosition {
+                    line: view.line,
+                    character: view.character,
+                },
+            )
+            .unwrap_or_else(|| format!("`{position}`")),
+    ];
     parts.push(match view.error {
         Some(error) if error.stopped() => "❌ Lean worker stopped".into(),
         Some(_) => "❌ request failed".into(),
@@ -87,6 +193,10 @@ mod tests {
     use super::*;
     use crate::infoview::parse_tactic;
     use serde_json::json;
+
+    fn render(view: &View<'_>) -> String {
+        super::render(view, &mut Links::default())
+    }
 
     fn view<'a>(goals: &'a Goals, filters: &'a GoalFilters) -> View<'a> {
         View {

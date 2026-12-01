@@ -44,6 +44,8 @@ Set `infoview.show_instances`, `show_types`, `show_inaccessible`, or `show_let_v
 
 Structured messages also preserve embedded expressions, goals, and traces. Markdown shows available trace text and marks children that require interactive expansion. Unsupported servers retain ordinary diagnostic messages.
 
+Click the file position at the top or a message's position to open its Lean source. Structured goals and messages also show **Definitions** links below their code blocks when Lean can locate an expression's definition. Links appear after the cursor settles; lookups are limited to 32 expressions per view, with at most four requests at a time. Plain-goal fallback keeps source links but cannot provide expression definitions.
+
 With structured InfoView enabled, Lean represents traces as `(trace)` in Zed's ordinary diagnostics; read their contents in InfoView.
 
 InfoView uses a generated Markdown file in Zed's Markdown preview. It opens once per project; Zed restores it with the layout afterward. Move it into a right-hand split for side-by-side use. To reopen it, use [Open InfoView](#commands) or open `.lake/InfoView.md`.

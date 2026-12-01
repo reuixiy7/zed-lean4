@@ -38,6 +38,7 @@ mod goals;
 mod hover;
 pub mod infoview;
 pub mod lsp;
+mod navigation;
 mod render;
 mod rpc;
 mod server;

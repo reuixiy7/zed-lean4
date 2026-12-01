@@ -142,6 +142,9 @@ pub fn lean_tags(d: &serde_json::Map<String, Value>) -> impl Iterator<Item = u64
 pub struct Diagnostic {
     pub severity: Severity,
     pub start: Position,
+    /// The underline/command position; `start` may instead be fullRange's start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_start: Option<Position>,
     pub end_line: u64,
     pub end_character: u64,
     pub message: String,
@@ -183,6 +186,7 @@ impl Diagnostic {
         Some(Self {
             severity,
             start,
+            source_start: value.pointer("/range/start").and_then(Position::from_json),
             end_line: end.line,
             end_character: end.character,
             message,

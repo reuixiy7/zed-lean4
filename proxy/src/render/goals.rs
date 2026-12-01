@@ -1,12 +1,18 @@
 //! The tactic state and expected type, using Lean's structured goal information.
 
+use super::Links;
 use super::code::push_code;
 use crate::infoview::{
     GoalFilters, Goals, InteractiveHypothesis, TacticGoals, TaggedText, TermGoal,
 };
 
 /// Appends goals and expected type; returns whether anything was written.
-pub fn render(out: &mut String, goals: &Goals, filters: &GoalFilters) -> bool {
+pub fn render(
+    out: &mut String,
+    goals: &Goals,
+    filters: &GoalFilters,
+    links: &mut Links<'_>,
+) -> bool {
     let mut wrote = false;
     let mut marked = false;
     if let Some(tactic) = &goals.tactic {
@@ -33,6 +39,10 @@ pub fn render(out: &mut String, goals: &Goals, filters: &GoalFilters) -> bool {
                         &mut marked,
                     );
                     push_code(out, &body);
+                    links.tagged(
+                        out,
+                        std::iter::once(&goal.ty).chain(context_expressions(&goal.hyps, filters)),
+                    );
                 }
             }
             TacticGoals::Plain(goals) => {
@@ -64,6 +74,10 @@ pub fn render(out: &mut String, goals: &Goals, filters: &GoalFilters) -> bool {
                     &mut marked,
                 );
                 push_code(out, &body);
+                links.tagged(
+                    out,
+                    std::iter::once(&goal.ty).chain(context_expressions(&goal.hyps, filters)),
+                );
             }
             TermGoal::Plain(goal) => push_code(out, goal),
         }
@@ -151,6 +165,30 @@ fn context(
     out
 }
 
+fn context_expressions<'a>(
+    hypotheses: &'a [InteractiveHypothesis],
+    filters: &'a GoalFilters,
+) -> impl Iterator<Item = &'a TaggedText> {
+    hypotheses
+        .iter()
+        .filter(move |hypothesis| {
+            (!hypothesis.is_instance || filters.show_instances)
+                && (!hypothesis.is_type || filters.show_types)
+                && hypothesis.names.iter().any(|name| {
+                    !name.contains("[anonymous]")
+                        && (filters.show_inaccessible || !name.contains('✝'))
+                })
+        })
+        .flat_map(move |hypothesis| {
+            std::iter::once(&hypothesis.ty).chain(
+                hypothesis
+                    .val
+                    .iter()
+                    .filter(move |_| filters.show_let_values),
+            )
+        })
+}
+
 fn marker(inserted: bool, removed: bool, changed: bool) -> Option<&'static str> {
     match (inserted, removed, changed) {
         (true, false, _) => Some("  -- +"),
@@ -216,6 +254,7 @@ mod tests {
                 term: parse_term(term, interactive).unwrap(),
             },
             &filters,
+            &mut Links::default(),
         );
         out
     }

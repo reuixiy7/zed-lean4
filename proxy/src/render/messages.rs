@@ -1,5 +1,6 @@
 //! Diagnostics: at the cursor line, counts, and all messages of the file.
 
+use super::Links;
 use super::code::push_code;
 use super::interactive;
 use crate::infoview::{InteractiveDiagnostic, SourcePosition, SourceRange};
@@ -159,14 +160,14 @@ impl<'a> Messages<'a> {
     }
 
     /// Appends the messages covering the cursor line; returns whether there were any.
-    pub fn at_cursor(&self, out: &mut String, line: u64) -> bool {
+    pub fn at_cursor(&self, out: &mut String, line: u64, links: &mut Links<'_>) -> bool {
         let mut any = false;
         for d in self.entries.iter().filter(|d| d.range().covers_line(line)) {
             if !any {
                 out.push_str("## Messages\n\n");
                 any = true;
             }
-            push_message(out, d);
+            push_message(out, d, links);
         }
         any
     }
@@ -175,7 +176,7 @@ impl<'a> Messages<'a> {
     ///
     /// Bound the message count rather than truncating each message: expected/actual
     /// types and later lines of an error are often the information the user needs.
-    pub fn all(&self, out: &mut String) {
+    pub fn all(&self, out: &mut String, links: &mut Links<'_>) {
         let mut sorted: Vec<_> = self.entries.iter().filter(|d| !d.silent()).collect();
         if sorted.is_empty() {
             return;
@@ -191,7 +192,7 @@ impl<'a> Messages<'a> {
         out.push_str(&format!("---\n\n## All messages ({})\n\n", sorted.len()));
         for d in sorted.iter().take(MAX_ROWS) {
             out.push_str("### ");
-            push_message(out, d);
+            push_message(out, d, links);
         }
         if sorted.len() > MAX_ROWS {
             out.push_str(&format!(
@@ -202,16 +203,30 @@ impl<'a> Messages<'a> {
     }
 }
 
-fn push_message(out: &mut String, diagnostic: &Message<'_>) {
-    let start = diagnostic.range().start;
-    out.push_str(&format!(
-        "{} `{}:{}`\n\n",
-        icon(diagnostic),
-        start.line + 1,
-        start.character + 1
-    ));
+fn push_message(out: &mut String, diagnostic: &Message<'_>, links: &mut Links<'_>) {
+    // fullRange determines which messages cover the cursor, while range points
+    // at the actual error or command rather than its enclosing declaration.
+    let start = diagnostic
+        .interactive
+        .map(|d| d.range.start)
+        .or_else(|| {
+            diagnostic.plain.map(|d| {
+                let position = d.source_start.unwrap_or(d.start);
+                SourcePosition {
+                    line: position.line,
+                    character: position.character,
+                }
+            })
+        })
+        .unwrap();
+    let position = format!("{}:{}", start.line + 1, start.character + 1);
+    let location = links
+        .source(&position, start)
+        .unwrap_or_else(|| format!("`{position}`"));
+    out.push_str(&format!("{} {}\n\n", icon(diagnostic), location));
     if let Some(rich) = diagnostic.interactive {
         push_code(out, &interactive::message(&rich.message));
+        links.tagged(out, [&rich.message]);
     } else if let Some(plain) = diagnostic.plain {
         push_code(out, &plain.message);
     }
@@ -227,11 +242,11 @@ mod tests {
     }
 
     fn at_cursor(out: &mut String, diagnostics: &[Diagnostic], line: u64) -> bool {
-        Messages::new(diagnostics, None).at_cursor(out, line)
+        Messages::new(diagnostics, None).at_cursor(out, line, &mut Links::default())
     }
 
     fn all(out: &mut String, diagnostics: &[Diagnostic]) {
-        Messages::new(diagnostics, None).all(out);
+        Messages::new(diagnostics, None).all(out, &mut Links::default());
     }
 
     fn diag(severity: u64, line: u64, end: u64, message: &str) -> Diagnostic {
@@ -365,7 +380,7 @@ mod tests {
         let messages = Messages::new(&plain, Some(&rich));
         assert_eq!(messages.counts(), ["❌ 3", "⚠️ 1"]);
         let mut out = String::new();
-        messages.all(&mut out);
+        messages.all(&mut out, &mut Links::default());
         assert!(out.contains("## All messages (4)"), "{out}");
         for text in ["rich one", "rich two", "rich only", "unmatched"] {
             assert_eq!(out.matches(text).count(), 1, "{out}");
@@ -388,12 +403,12 @@ mod tests {
         let messages = Messages::new(&plain, Some(&rich));
         assert_eq!(messages.counts(), ["✅ 1"]);
         let mut out = String::new();
-        messages.all(&mut out);
+        messages.all(&mut out, &mut Links::default());
         assert!(out.contains("## All messages (1)"), "{out}");
         assert!(out.contains("regular information"), "{out}");
         assert!(!out.contains("Goals accomplished"), "{out}");
         let mut at_cursor = String::new();
-        messages.at_cursor(&mut at_cursor, 0);
+        messages.at_cursor(&mut at_cursor, 0, &mut Links::default());
         assert!(at_cursor.contains("✅ `1:1`"), "{at_cursor}");
         assert!(at_cursor.contains("regular information"), "{at_cursor}");
     }
@@ -411,9 +426,9 @@ mod tests {
         let messages = Messages::new(&plain, Some(&rich));
         assert_eq!(messages.counts(), ["✅ 1"]);
         let mut out = String::new();
-        messages.all(&mut out);
+        messages.all(&mut out, &mut Links::default());
         assert!(out.is_empty());
-        assert!(messages.at_cursor(&mut out, 0));
+        assert!(messages.at_cursor(&mut out, 0, &mut Links::default()));
         assert_eq!(out.matches("Goals accomplished!").count(), 1);
     }
 
@@ -424,7 +439,7 @@ mod tests {
             let messages = Messages::new(&plain, rich);
             assert_eq!(messages.counts(), ["❌ 1"]);
             let mut out = String::new();
-            messages.all(&mut out);
+            messages.all(&mut out, &mut Links::default());
             assert!(out.contains("plain fallback"), "{out}");
         }
     }
@@ -440,9 +455,9 @@ mod tests {
         let messages = Messages::new(&plain, Some(&rich));
         assert_eq!(messages.counts(), ["❌ 1"]);
         let mut out = String::new();
-        assert!(messages.at_cursor(&mut out, 4));
+        assert!(messages.at_cursor(&mut out, 4, &mut Links::default()));
         assert!(out.contains("rich"), "{out}");
         assert!(!out.contains("plain"), "{out}");
-        assert!(!messages.at_cursor(&mut String::new(), 5));
+        assert!(!messages.at_cursor(&mut String::new(), 5, &mut Links::default()));
     }
 }

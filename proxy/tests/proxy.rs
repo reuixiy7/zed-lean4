@@ -382,6 +382,312 @@ fn structured_rpc_renders_primary_goal_before_term_and_releases_references() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[derive(Clone, Copy)]
+enum DefinitionReply {
+    Location,
+    Empty,
+    Unsupported,
+    DeferredFirst,
+}
+
+/// Exercises the normal CLI entry point, without a native-view consumer.
+fn markdown_navigation_proxy(
+    name: &str,
+    definition_reply: DefinitionReply,
+) -> (Proxy, PathBuf, Receiver<Value>) {
+    let dir = temp_dir(name);
+    let mut config = Config::new(dir.join(".lake/InfoView.md"));
+    config.auto_open = false;
+    let (queries, navigation_queries) = mpsc::channel();
+    let mut proxy =
+        Proxy::start_with(config, move |input, mut output| {
+            let requests = messages(input);
+            thread::spawn(move || {
+                let mut deferred = None;
+                let mut navigation_requests = 0;
+                for msg in requests {
+                    let method = msg["method"].as_str().unwrap_or_default();
+                    let range = json!({"start": {"line": 2, "character": 2},
+                    "end": {"line": 2, "character": 7}});
+                    let full_range = json!({"start": {"line": 0, "character": 0},
+                    "end": {"line": 3, "character": 0}});
+                    let expression = json!({"tag": [{"info": {"p": "shared-expression"}},
+                    {"text": "True"}]});
+                    if method == "textDocument/didOpen" {
+                        framing::write_message(
+                            &mut output,
+                            &json!({"jsonrpc": "2.0",
+                            "method": "textDocument/publishDiagnostics", "params": {
+                                "uri": "file:///tmp/Navigation.lean", "version": 1,
+                                "diagnostics": [{"range": range, "fullRange": full_range,
+                                    "severity": 1, "message": "plain diagnostic"}]
+                            }}),
+                        )
+                        .unwrap();
+                    }
+                    if method == "$/lean/test/progress" {
+                        let line = &msg["params"]["line"];
+                        framing::write_message(&mut output, &json!({"jsonrpc": "2.0",
+                        "method": "$/lean/fileProgress", "params": {
+                            "textDocument": {"uri": "file:///tmp/Navigation.lean", "version": 1},
+                            "processing": [{"range": {"start": {"line": line, "character": 0},
+                                "end": {"line": line, "character": 1}}}]
+                        }})).unwrap();
+                    }
+                    if method == "$/lean/rpc/release" {
+                        framing::write_message(
+                            &mut output,
+                            &json!({"jsonrpc": "2.0",
+                        "method": "$/lean/test/released", "params": msg["params"]}),
+                        )
+                        .unwrap();
+                    }
+                    if method == "$/lean/test/completeLate" {
+                        framing::write_message(
+                            &mut output,
+                            &json!({"jsonrpc": "2.0",
+                        "id": deferred.take().expect("pending navigation request"),
+                        "result": [{"targetUri": "file:///tmp/OldDefinition.lean",
+                            "targetRange": {"start": {"line": 0, "character": 0},
+                                "end": {"line": 0, "character": 1}},
+                            "targetSelectionRange": {"start": {"line": 0, "character": 0},
+                                "end": {"line": 0, "character": 1}},
+                            "lease": {"p": "late-navigation-reference"}}]}),
+                        )
+                        .unwrap();
+                    }
+                    let Some(id) = msg.get("id").cloned() else {
+                        continue;
+                    };
+                    let response = match method {
+                        "initialize" => json!({"jsonrpc": "2.0", "id": id,
+                        "result": {"capabilities": {}}}),
+                        "$/lean/rpc/connect" => json!({"jsonrpc": "2.0", "id": id,
+                        "result": {"sessionId": "navigation-session"}}),
+                        "$/lean/rpc/call" => {
+                            assert_eq!(msg["params"]["sessionId"], "navigation-session");
+                            let result = match msg["params"]["method"].as_str().unwrap() {
+                                "Lean.Widget.getInteractiveGoals" => json!({"goals": [{
+                                    "hyps": [{"names": ["h"], "type": expression}],
+                                    "type": {"append": [expression, {"text": " → "}, expression]},
+                                    "mvarId": "navigation-goal"
+                                }]}),
+                                "Lean.Widget.getInteractiveTermGoal" => Value::Null,
+                                "Lean.Widget.getInteractiveDiagnostics" => json!([{
+                                    "range": range, "fullRange": full_range, "severity": 1,
+                                    "message": {"append": [{"text": "rich diagnostic: "},
+                                        {"tag": [{"expr": expression}, {"text": ""}]}]}
+                                }]),
+                                "Lean.Widget.getGoToLocation" => {
+                                    let params = &msg["params"]["params"];
+                                    assert_eq!(params["kind"], "definition");
+                                    assert_eq!(params["info"], json!({"p": "shared-expression"}));
+                                    queries.send(params["info"].clone()).unwrap();
+                                    navigation_requests += 1;
+                                    match definition_reply {
+                                        DefinitionReply::DeferredFirst
+                                            if navigation_requests == 1 =>
+                                        {
+                                            deferred = Some(id);
+                                            continue;
+                                        }
+                                        DefinitionReply::Location
+                                        | DefinitionReply::DeferredFirst => json!([{
+                                            "targetUri": "file:///tmp/Definitions.lean",
+                                            "targetRange": {"start": {"line": 0, "character": 0},
+                                                "end": {"line": 9, "character": 0}},
+                                            "targetSelectionRange": {
+                                                "start": {"line": 7, "character": 3},
+                                                "end": {"line": 7, "character": 7}}
+                                        }]),
+                                        DefinitionReply::Empty => json!([]),
+                                        DefinitionReply::Unsupported => {
+                                            framing::write_message(&mut output, &json!({
+                                            "jsonrpc": "2.0", "id": id,
+                                            "error": {"code": -32601, "message": "not supported"}
+                                        })).unwrap();
+                                            continue;
+                                        }
+                                    }
+                                }
+                                method => panic!("unexpected structured request: {method}"),
+                            };
+                            json!({"jsonrpc": "2.0", "id": id, "result": result})
+                        }
+                        _ => json!({"jsonrpc": "2.0", "id": id, "result": null}),
+                    };
+                    framing::write_message(&mut output, &response).unwrap();
+                }
+            });
+        });
+    proxy.send([
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "capabilities": {"window": {"showDocument": {"support": false}}}
+        }}),
+        json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+            "textDocument": {"uri": "file:///tmp/Navigation.lean", "languageId": "lean4",
+                "version": 1, "text": "example : True := by\n  😀 exact trivial\n  sorry\n"}
+        }}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "textDocument/documentHighlight",
+            "params": {"textDocument": {"uri": "file:///tmp/Navigation.lean"},
+                "position": {"line": 1, "character": 5}}}),
+    ]);
+    (proxy, dir, navigation_queries)
+}
+
+#[test]
+fn markdown_navigation_links_sources_and_definitions_without_a_native_frontend() {
+    let (mut proxy, dir, queries) =
+        markdown_navigation_proxy("markdown-navigation", DefinitionReply::Location);
+    let goals_file = dir.join(".lake/InfoView.md");
+    let text = wait_for_file(&goals_file, |text| {
+        text.contains("Definitions:") && text.contains("rich diagnostic")
+    });
+    assert!(text.contains("h : True\n⊢ True → True"), "{text}");
+    assert!(text.contains("Navigation.lean:2:6]("), "{text}");
+    // Lean's UTF-16 column 5 follows a supplementary character: Zed's
+    // scalar-counted column is 5, rather than the unconverted 6.
+    assert!(text.contains("Navigation.lean#L2C5)"), "{text}");
+    assert!(text.contains("[3:3]("), "{text}");
+    assert!(text.contains("Navigation.lean#L3C3)"), "{text}");
+    assert!(text.contains("## Messages\n"), "{text}");
+    assert!(text.contains("## All messages (1)"), "{text}");
+    assert!(!text.contains("plain diagnostic"), "{text}");
+    assert!(text.contains("Definitions: [True]("), "{text}");
+    // The definition file is unopened: preserve its exact selection line,
+    // without inventing a column or using the enclosing targetRange.
+    assert!(text.contains("Definitions.lean#L8)"), "{text}");
+    assert!(!text.contains("Definitions.lean#L1)"), "{text}");
+    let mut in_code = false;
+    let mut definition_blocks = 0;
+    for line in text.lines() {
+        if line.starts_with("```") {
+            in_code = !in_code;
+        }
+        if line.starts_with("Definitions:") {
+            assert!(!in_code, "definition links must be clickable: {text}");
+            definition_blocks += 1;
+        }
+    }
+    assert_eq!(
+        definition_blocks, 3,
+        "goal and both message sections: {text}"
+    );
+    assert_eq!(
+        queries.recv_timeout(TIMEOUT).unwrap(),
+        json!({"p": "shared-expression"})
+    );
+
+    // A status-only redraw reuses a lookup shared by the goal, hypothesis,
+    // repeated expression tags and the two presentations of the rich message.
+    for line in [0, 1] {
+        proxy.send([json!({"jsonrpc": "2.0", "method": "$/lean/test/progress",
+            "params": {"line": line}})]);
+        let updated = wait_for_file(&goals_file, |text| {
+            text.contains(&format!("elaborating line {}", line + 1))
+                && text.contains("Definitions:")
+        });
+        assert!(
+            updated.contains(&format!("elaborating line {}", line + 1)),
+            "{updated}"
+        );
+        assert!(updated.contains("Definitions.lean#L8)"), "{updated}");
+    }
+    assert!(
+        queries.recv_timeout(Duration::from_millis(400)).is_err(),
+        "duplicate references and progress must not repeat definition RPCs"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn missing_markdown_navigation_preserves_goals_and_caches_negative_results() {
+    for (name, reply) in [
+        ("markdown-navigation-empty", DefinitionReply::Empty),
+        (
+            "markdown-navigation-unsupported",
+            DefinitionReply::Unsupported,
+        ),
+    ] {
+        let (mut proxy, dir, queries) = markdown_navigation_proxy(name, reply);
+        let goals_file = dir.join(".lake/InfoView.md");
+        assert_eq!(
+            queries.recv_timeout(TIMEOUT).unwrap(),
+            json!({"p": "shared-expression"})
+        );
+        // The progress message follows the navigation reply on the server pipe,
+        // making its rendered status a barrier for the optional RPC response.
+        proxy.send([json!({"jsonrpc": "2.0", "method": "$/lean/test/progress",
+            "params": {"line": 1}})]);
+        let text = wait_for_file(&goals_file, |text| {
+            text.contains("elaborating line 2") && text.contains("rich diagnostic")
+        });
+        assert!(text.contains("h : True\n⊢ True → True"), "{text}");
+        assert!(text.contains("elaborating line 2"), "{text}");
+        assert!(text.contains("Navigation.lean#L3C3)"), "{text}");
+        assert!(!text.contains("Definitions:"), "{text}");
+        assert!(!text.contains("InfoView request failed"), "{text}");
+        assert!(
+            queries.recv_timeout(Duration::from_millis(400)).is_err(),
+            "empty and unsupported lookups must not be retried on a redraw"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn markdown_navigation_discards_old_version_links_and_releases_late_references() {
+    let (mut proxy, dir, queries) =
+        markdown_navigation_proxy("markdown-navigation-late", DefinitionReply::DeferredFirst);
+    let goals_file = dir.join(".lake/InfoView.md");
+    queries.recv_timeout(TIMEOUT).expect("first version lookup");
+    proxy.send([
+        json!({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {
+            "textDocument": {"uri": "file:///tmp/Navigation.lean", "version": 2},
+            "contentChanges": [{"text": "example : True := by\n  exact trivial\n"}]
+        }}),
+    ]);
+    queries
+        .recv_timeout(TIMEOUT)
+        .expect("replacement version lookup");
+    let text = wait_for_file(&goals_file, |text| {
+        text.contains("Definitions.lean#L8)") && text.contains("Navigation.lean#L2C6)")
+    });
+    assert!(text.contains("Definitions.lean#L8)"), "{text}");
+    assert!(text.contains("Navigation.lean#L2C6)"), "{text}");
+    assert!(!text.contains("rich diagnostic"), "{text}");
+
+    proxy.send([json!({"jsonrpc": "2.0", "method": "$/lean/test/completeLate"})]);
+    let received = proxy.receive_until(|messages| {
+        messages.iter().any(|message| {
+            message["method"] == "$/lean/test/released"
+                && message["params"]["refs"].as_array().is_some_and(|refs| {
+                    refs.iter()
+                        .any(|reference| reference["p"] == "late-navigation-reference")
+                })
+        })
+    });
+    assert!(
+        received.iter().any(|message| {
+            message["method"] == "$/lean/test/released"
+                && message["params"]["refs"].as_array().is_some_and(|refs| {
+                    refs.iter()
+                        .any(|reference| reference["p"] == "late-navigation-reference")
+                })
+        }),
+        "late navigation references must be released: {received:?}"
+    );
+    let after_late = std::fs::read_to_string(&goals_file).unwrap();
+    assert!(
+        after_late.contains("h : True\n⊢ True → True"),
+        "{after_late}"
+    );
+    assert!(after_late.contains("Definitions.lean#L8)"), "{after_late}");
+    assert!(!after_late.contains("OldDefinition.lean"), "{after_late}");
+    assert!(queries.recv_timeout(Duration::from_millis(400)).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn disabling_infoview_keeps_unicode_input_hovers_status_and_reference_available() {
     const SHOW_ABBREVIATIONS: &str = "Lean 4: Show Unicode Input Abbreviations";
@@ -1371,7 +1677,7 @@ fn marks_proved_theorems() {
     assert_eq!(d["range"]["start"], json!({"line": 0, "character": 8}));
     assert_eq!(d["range"]["end"], json!({"line": 0, "character": 11}));
 
-    let text = wait_for_file(&goals_file, |t| t.contains("✅ `1:1`"));
+    let text = wait_for_file(&goals_file, |t| t.contains("✅ [1:1]("));
     assert!(text.contains("✅ 1"), "{text}");
     assert!(!text.contains("All messages"), "{text}");
     let _ = std::fs::remove_dir_all(&dir);

@@ -34,6 +34,7 @@ pub enum Pending {
     },
     RpcDiagnostics(Session),
     RpcView(Session),
+    RpcNavigation(Session),
     /// A cancelled RPC can still return references that we must release.
     DiscardRpc(Session),
     /// The goal for the client's hover request with this id.
@@ -97,6 +98,11 @@ pub enum Event {
     },
     CancelView(u64),
     ViewResult {
+        id: RequestId,
+        result: ResponseResult,
+        session: Session,
+    },
+    NavigationResult {
         id: RequestId,
         result: ResponseResult,
         session: Session,
@@ -264,7 +270,8 @@ impl Shared {
                     Some(
                         Pending::RpcGoal { session, .. }
                         | Pending::RpcDiagnostics(session)
-                        | Pending::RpcView(session),
+                        | Pending::RpcView(session)
+                        | Pending::RpcNavigation(session),
                     ) => {
                         state
                             .pending

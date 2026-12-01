@@ -64,6 +64,13 @@ pub fn forward(shared: &Shared, input: impl Read) -> io::Result<()> {
                             session,
                         });
                     }
+                    Pending::RpcNavigation(session) => {
+                        shared.event(Event::NavigationResult {
+                            id,
+                            result,
+                            session,
+                        });
+                    }
                     Pending::DiscardRpc(session) => {
                         if let Ok(value) = result {
                             References::new(session, &value).release(shared);

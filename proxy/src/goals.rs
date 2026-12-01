@@ -3,6 +3,7 @@
 
 use crate::infoview::{self, Goals, InteractiveDiagnostic, TermGoal};
 use crate::lsp::{Diagnostic, RequestId, ResponseError, ResponseResult};
+use crate::navigation;
 use crate::render;
 use crate::rpc::{self, References, Session};
 use crate::shared::{Event, GoalKind, GoalTarget, Pending, Shared, log};
@@ -18,6 +19,7 @@ const DEBOUNCE: Duration = Duration::from_millis(100);
 const STALE_AFTER: Duration = Duration::from_millis(300);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const WRITE_RETRY: Duration = Duration::from_secs(1);
+const LINK_WRITE_DELAY: Duration = Duration::from_millis(50);
 
 struct DiagnosticSnapshot {
     version: Option<i64>,
@@ -44,6 +46,8 @@ struct Worker<'a> {
     diagnostics_at: Option<Instant>,
     diagnostics_supported: bool,
     interactions: Controller,
+    navigation: navigation::Resolver,
+    navigation_write_at: Option<Instant>,
     elaborating: HashMap<String, u64>,
     request_at: Option<Instant>,
     stale_at: Option<Instant>,
@@ -82,6 +86,8 @@ pub fn worker(shared: &Shared, events: Receiver<Event>) {
             worker.diagnostics_at,
             worker.diagnostic_request.as_ref().map(|r| r.deadline),
             worker.interactions.deadline(),
+            worker.navigation.deadline(),
+            worker.navigation_write_at,
         ]
         .into_iter()
         .flatten()
@@ -118,6 +124,8 @@ impl<'a> Worker<'a> {
             diagnostics_at: None,
             diagnostics_supported: true,
             interactions: Controller::new(shared.view.clone()),
+            navigation: navigation::Resolver::default(),
+            navigation_write_at: None,
             elaborating: HashMap::new(),
             request_at: None,
             stale_at: None,
@@ -270,6 +278,25 @@ impl<'a> Worker<'a> {
                     self.failed(error);
                 }
             }
+            Event::NavigationResult {
+                id,
+                result,
+                session,
+            } => {
+                let fatal = result
+                    .as_ref()
+                    .err()
+                    .filter(|error| error.reconnect() || error.stopped())
+                    .cloned();
+                if self.navigation.arrive(self.shared, id, result, session) {
+                    if let Some(error) = fatal {
+                        self.failed(error);
+                    } else {
+                        self.navigation_write_at
+                            .get_or_insert(Instant::now() + LINK_WRITE_DELAY);
+                    }
+                }
+            }
             Event::Stopped(done) => {
                 // The stream has closed: the server already owns cleanup, and
                 // cancellation/release notifications would write to a broken pipe.
@@ -285,6 +312,8 @@ impl<'a> Worker<'a> {
                 self.timeout_at = None;
                 self.request_at = None;
                 self.stopped = true;
+                self.navigation.stop();
+                self.navigation_write_at = None;
                 self.interactions.stop(self.shared, false);
                 self.diagnostic_request = None;
                 self.diagnostic_refs = None;
@@ -312,6 +341,8 @@ impl<'a> Worker<'a> {
     }
 
     fn release_shown(&mut self) {
+        self.navigation.clear(self.shared);
+        self.navigation_write_at = None;
         self.interactions.stop(self.shared, true);
         for refs in self.shown_refs.iter_mut().filter_map(Option::take) {
             refs.release(self.shared);
@@ -347,6 +378,8 @@ impl<'a> Worker<'a> {
         if target == self.target {
             return;
         }
+        self.navigation.clear(self.shared);
+        self.navigation_write_at = None;
         self.cancel_round();
         if self.target.as_ref().map(|t| &t.cursor.uri) != target.as_ref().map(|t| &t.cursor.uri) {
             self.release_session();
@@ -378,6 +411,10 @@ impl<'a> Worker<'a> {
         self.sync_target();
         let now = Instant::now();
         self.interactions.tick(self.shared);
+        if self.navigation.tick(self.shared) {
+            self.navigation_write_at
+                .get_or_insert(now + LINK_WRITE_DELAY);
+        }
         if self
             .session
             .as_ref()
@@ -422,6 +459,10 @@ impl<'a> Worker<'a> {
             self.request_goals();
         }
         if self.write_at.is_some_and(|at| at <= now) {
+            self.write();
+        }
+        if self.navigation_write_at.is_some_and(|at| at <= now) {
+            self.navigation_write_at = None;
             self.write();
         }
     }
@@ -599,6 +640,8 @@ impl<'a> Worker<'a> {
                 self.error = None;
             }
             if let Some(old) = self.shown_refs[1].take() {
+                self.navigation.clear(self.shared);
+                self.navigation_write_at = None;
                 old.release(self.shared);
             }
             self.shown.term = term;
@@ -609,6 +652,8 @@ impl<'a> Worker<'a> {
     fn request_goals(&mut self) {
         self.sync_target();
         self.cancel_round();
+        self.navigation.clear(self.shared);
+        self.navigation_write_at = None;
         self.request_at = None;
         let Some(target) = self.target.clone() else {
             return;
@@ -675,6 +720,8 @@ impl<'a> Worker<'a> {
     }
 
     fn clear_interactive_diagnostics(&mut self) {
+        self.navigation.clear(self.shared);
+        self.navigation_write_at = None;
         self.interactions.stop(self.shared, true);
         if let Some(request) = self.diagnostic_request.take() {
             self.shared.cancel_server([request.id]);
@@ -754,6 +801,8 @@ impl<'a> Worker<'a> {
         match result {
             Ok(value) => match serde_json::from_value::<Vec<InteractiveDiagnostic>>(value) {
                 Ok(messages) if !messages.is_empty() => {
+                    self.navigation.clear(self.shared);
+                    self.navigation_write_at = None;
                     self.interactions.stop(self.shared, true);
                     if let Some(old) = self.diagnostic_refs.take() {
                         old.release(self.shared);
@@ -832,24 +881,66 @@ impl<'a> Worker<'a> {
                 snapshot,
             );
         }
+        // Clone only buffers needed for links, and release the editor-state lock
+        // before rendering. Unopened targets use a line-only link, avoiding disk
+        // reads and keeping UTF-16 columns from being mistaken for Zed columns.
+        let mut buffers = render::SourceBuffers::new();
+        {
+            let state = self.shared.state();
+            for uri in self.target.iter().map(|target| &target.cursor.uri).chain(
+                self.navigation
+                    .definitions()
+                    .values()
+                    .flatten()
+                    .map(|location| &location.target_uri),
+            ) {
+                if let Some(document) = state.documents.get(uri) {
+                    buffers
+                        .entry(uri.clone())
+                        .or_insert_with(|| document.clone());
+                }
+            }
+        }
+        let mut references = Vec::new();
         let text = match &self.target {
             None => render::PLACEHOLDER.to_owned(),
             Some(target) => {
                 let cursor = &target.cursor;
-                render::render(&render::View {
-                    file: &self.file,
-                    line: cursor.pos.line,
-                    character: cursor.pos.character,
-                    elaborating: self.elaborating.get(&cursor.uri).copied(),
-                    stale: self.stale,
-                    goals: &self.shown,
-                    filters: &self.shared.config.goal_filters,
-                    error,
-                    diagnostics,
-                    interactive_diagnostics: self.interactive_diagnostics.as_deref(),
-                })
+                let mut links = render::Links::new(
+                    &cursor.uri,
+                    &self.shared.config.goals_file,
+                    &buffers,
+                    self.navigation.definitions(),
+                );
+                let text = render::render(
+                    &render::View {
+                        file: &self.file,
+                        line: cursor.pos.line,
+                        character: cursor.pos.character,
+                        elaborating: self.elaborating.get(&cursor.uri).copied(),
+                        stale: self.stale,
+                        goals: &self.shown,
+                        filters: &self.shared.config.goal_filters,
+                        error,
+                        diagnostics,
+                        interactive_diagnostics: self.interactive_diagnostics.as_deref(),
+                    },
+                    &mut links,
+                );
+                references = links.into_references();
+                text
             }
         };
+        if !self.stale
+            && !self.stopped
+            && self.error.is_none()
+            && self.outstanding.is_empty()
+            && self.request_at.is_none()
+            && let (Some(target), Some(session)) = (&self.target, &self.session)
+        {
+            self.navigation
+                .update(self.shared, target, session, references);
+        }
         self.write_at = None;
         if text != self.last_written {
             if write_file(&self.shared.config.goals_file, &text) {
